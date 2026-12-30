@@ -1,8 +1,9 @@
 import os
 import time
+from urllib.parse import unquote
+
 import requests
 from flask import Flask, request, jsonify
-from urllib.parse import unquote
 
 app = Flask(__name__)
 
@@ -10,66 +11,95 @@ BASE = "https://api.v02.savethevideo.com"
 ORIGIN = "https://www.savethevideo.com"
 
 HEADERS = {
-    "host": "api.v02.savethevideo.com",
-    "accept": "application/json",
-    "content-type": "application/json",
-    "origin": ORIGIN,
-    "referer": f"{ORIGIN}/",
-    "sec-fetch-site": "same-site",
-    "sec-fetch-mode": "cors",
-    "sec-fetch-dest": "empty",
-    "sec-gpc": "1",
-    "accept-language": "en-GB,en;q=0.8",
-    "accept-encoding": "gzip, deflate, br",
-    "user-agent": (
-        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/155.0.0.0 Mobile Safari/537.36"
+    "Accept": "application/json",
+    "Content-Type": "application/json",
+    "Origin": ORIGIN,
+    "Referer": f"{ORIGIN}/",
+    "User-Agent": (
+        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
     ),
-    "sec-ch-ua": '"Brave";v="155", "Chromium";v="155", "Not(A:Brand";v="24"',
-    "sec-ch-ua-mobile": "?1",
-    "sec-ch-ua-platform": '"Android"',
 }
 
+SESSION = requests.Session()
+SESSION.headers.update(HEADERS)
 
-def create_task(url: str) -> str:
-    """POST /tasks -> returns task id."""
-    r = requests.post(
+
+def create_task(url: str) -> dict:
+    response = SESSION.post(
         f"{BASE}/tasks",
-        headers=HEADERS,
         json={"type": "info", "url": url},
         timeout=30,
     )
-    r.raise_for_status()
-    data = r.json()
-    task_id = data.get("id")
-    if not task_id:
-        raise RuntimeError(f"No task id in response: {data}")
-    return task_id
+    response.raise_for_status()
+    data = response.json()
+    if not isinstance(data, dict) or not data.get("id"):
+        raise RuntimeError(f"SaveTheVideo did not return a task ID: {data}")
+    return data
 
 
-def poll_task(task_id: str, timeout: int = 90, interval: float = 1.5) -> dict:
-    """Poll /tasks/{id} until state=completed or error/timeout."""
-    deadline = time.time() + timeout
-    last = None
-    while time.time() < deadline:
-        r = requests.get(f"{BASE}/tasks/{task_id}", headers=HEADERS, timeout=30)
-        r.raise_for_status()
-        data = r.json()
-        last = data
-        state = data.get("state")
+def poll_task(task: dict, timeout: int = 90, interval: float = 1.5) -> dict:
+    """Use the create response first, then poll until the task finishes."""
+    task_id = task["id"]
+    deadline = time.monotonic() + timeout
+    last_404 = None
+
+    while True:
+        state = str(task.get("state", "")).lower()
         if state == "completed":
-            return data
+            return task
         if state in ("error", "failed", "cancelled"):
-            raise RuntimeError(f"Task {state}: {data}")
+            raise RuntimeError(f"SaveTheVideo task {state}: {task}")
+        if time.monotonic() >= deadline:
+            if last_404:
+                raise RuntimeError(
+                    f"SaveTheVideo returned 404 for task {task_id} repeatedly. "
+                    f"The upstream task endpoint may be unavailable. Response: {last_404}"
+                )
+            raise TimeoutError(
+                f"Task {task_id} timed out. Last response: {task}"
+            )
+
         time.sleep(interval)
-    raise TimeoutError(f"Task {task_id} timed out. Last state: {last}")
+        try:
+            response = SESSION.get(f"{BASE}/tasks/{task_id}", timeout=30)
+            if response.status_code == 404:
+                # A newly-created task may take a moment to become readable.
+                last_404 = response.text[:500]
+                continue
+            response.raise_for_status()
+            task = response.json()
+            if not isinstance(task, dict):
+                raise RuntimeError(f"Unexpected task response: {task}")
+        except requests.RequestException as exc:
+            raise RuntimeError(f"Could not check SaveTheVideo task {task_id}: {exc}") from exc
+
 
 
 def parse_result(task: dict) -> dict:
-    """Extract clean download info from completed task."""
+    result = task.get("result") or []
+    if isinstance(result, dict):
+        items = [result]
+    elif isinstance(result, list):
+        items = result
+    else:
+        items = []
+
     videos = []
-    for item in task.get("result", []) or []:
-        if item.get("_type") == "video" or item.get("url"):
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if item.get("_type") == "video" or item.get("url") or item.get("formats"):
+            formats = []
+            for fmt in item.get("formats") or []:
+                if isinstance(fmt, dict):
+                    formats.append({
+                        "url": fmt.get("url"),
+                        "ext": fmt.get("ext"),
+                        "format": fmt.get("format"),
+                        "format_id": fmt.get("format_id"),
+                        "protocol": fmt.get("protocol"),
+                    })
             videos.append({
                 "title": item.get("title"),
                 "url": item.get("url"),
@@ -79,16 +109,7 @@ def parse_result(task: dict) -> dict:
                 "thumbnail": item.get("thumbnail"),
                 "description": item.get("description"),
                 "webpage_url": item.get("webpage_url"),
-                "formats": [
-                    {
-                        "url": f.get("url"),
-                        "ext": f.get("ext"),
-                        "format": f.get("format"),
-                        "format_id": f.get("format_id"),
-                        "protocol": f.get("protocol"),
-                    }
-                    for f in item.get("formats", [])
-                ],
+                "formats": formats,
             })
     return {"videos": videos, "count": len(videos)}
 
@@ -96,14 +117,14 @@ def parse_result(task: dict) -> dict:
 def extract_video(url: str) -> dict:
     url = unquote(url).strip()
     if not url.startswith(("http://", "https://")):
-        raise ValueError("Invalid URL — must start with http:// or https://")
+        raise ValueError("Invalid URL: must start with http:// or https://")
 
-    task_id = create_task(url)
-    completed = poll_task(task_id)
+    created = create_task(url)
+    completed = poll_task(created)
     parsed = parse_result(completed)
     return {
         "success": parsed["count"] > 0,
-        "task_id": task_id,
+        "task_id": created["id"],
         "source_url": url,
         "count": parsed["count"],
         "videos": parsed["videos"],
@@ -114,11 +135,11 @@ def extract_video(url: str) -> dict:
 def home():
     return jsonify({
         "name": "All-in-One Downloader API",
+        "status": "online",
         "usage": {
-            "GET /api?url=<video_url>": "extract download links",
-            "POST /api JSON {url: ...}": "same",
+            "GET /api?url=<video_url>": "Extract video information and download links",
+            "POST /api JSON {\"url\": \"...\"}": "Same operation",
         },
-        "example": "/api?url=https://faphouse2.com/videos/stripping-cheerleader-zK6R81",
     })
 
 
@@ -127,7 +148,7 @@ def api():
     try:
         if request.method == "POST":
             data = request.get_json(silent=True) or request.form or {}
-            target = data.get("url")
+            target = data.get("url") if hasattr(data, "get") else None
         else:
             target = request.args.get("url")
 
@@ -137,14 +158,21 @@ def api():
         result = extract_video(target)
         return jsonify(result), (200 if result["success"] else 502)
 
-    except ValueError as e:
-        return jsonify({"success": False, "error": str(e)}), 400
-    except (RuntimeError, TimeoutError) as e:
-        return jsonify({"success": False, "error": str(e)}), 502
-    except requests.HTTPError as e:
-        return jsonify({"success": False, "error": f"Upstream HTTP error: {e}"}), 502
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+    except ValueError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
+    except (RuntimeError, TimeoutError) as exc:
+        return jsonify({"success": False, "error": str(exc)}), 502
+    except requests.HTTPError as exc:
+        status = exc.response.status_code if exc.response is not None else "unknown"
+        return jsonify({
+            "success": False,
+            "error": f"Upstream HTTP error ({status}): {exc}",
+        }), 502
+    except requests.RequestException as exc:
+        return jsonify({"success": False, "error": f"Upstream connection error: {exc}"}), 502
+    except Exception as exc:
+        app.logger.exception("Unexpected API error")
+        return jsonify({"success": False, "error": f"Internal server error: {exc}"}), 500
 
 
 if __name__ == "__main__":
